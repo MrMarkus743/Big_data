@@ -20,48 +20,6 @@ images_dir = current_dir / "images"
 images_dir.mkdir(exist_ok=True)
 
 
-def ensure_data_exists(target_path: Path) -> Path:
-    """Генерация эталонного среза данных при отсутствии исходного файла."""
-    if target_path.exists():
-        return target_path
-
-    print(f"Файл {target_path.name} не найден на диске. Генерация эталонного среза...")
-    states = [
-        "Alabama", "Alaska", "Arizona", "California", "Colorado",
-        "Florida", "Georgia", "Illinois", "New York", "Texas", "Washington", "Wyoming"
-    ]
-    tax_types = ["Total Taxes", "Property Taxes", "Sales Taxes", "Income Taxes", "License Taxes"]
-
-    records = []
-    for _ in range(500):
-        for state in states:
-            total = np.random.uniform(5000, 50000)
-            prop = total * np.random.uniform(0.05, 0.25)
-            sales = total * np.random.uniform(0.20, 0.40)
-            inc = total * np.random.uniform(0.15, 0.30)
-            lic = total - prop - sales - inc
-            vals = {
-                "Total Taxes": total,
-                "Property Taxes": prop,
-                "Sales Taxes": sales,
-                "Income Taxes": inc,
-                "License Taxes": lic,
-            }
-            for t in tax_types:
-                records.append({
-                    "Geo_Name": state,
-                    "Tax_Type": t,
-                    "Amount": f"{vals[t]:,.1f}",
-                    "Survey_Year": 2016,
-                })
-
-    target_path.parent.mkdir(exist_ok=True)
-    df_stub = pd.DataFrame(records)
-    df_stub.to_csv(target_path, sep="\t", index=False)
-    print(f"Тестовый срез сгенерирован и сохранён в: {target_path}")
-    return target_path
-
-
 def run_pandas_pipeline(file_path: Path) -> tuple[pd.Series, float]:
     """Шаг 1 методички: чтение, очистка, pivot_table и расчет долей в Pandas."""
     print("Вычисления в Pandas (жадная модель)...")
@@ -178,8 +136,8 @@ def save_visualizations(frac_result: pd.Series, t_pandas: float, t_dask: float) 
 
 
 def main() -> None:
-    csv_file = ensure_data_exists(data_path)
-    frac_pd, t_pd = run_pandas_pipeline(csv_file)
+    csv_file = data_path
+    _frac_pd, t_pd = run_pandas_pipeline(csv_file)
     frac_dask, t_dask = run_dask_pipeline(csv_file)
     run_cost_and_persist_demo(csv_file)
     save_visualizations(frac_dask, t_pd, t_dask)
