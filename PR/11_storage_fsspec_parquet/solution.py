@@ -1,12 +1,7 @@
-"""Практическое занятие № 6.1: fsspec и колоночный формат Parquet.
-
-Реализация автоматического скачивания исходных датасетов по ссылкам кафедры,
-инспекция fsspec, метаданных Parquet, бенчмарк компрессии (Snappy vs ZSTD)
-и исследование RLE-кодирования.
-"""
-
+"""Практическая работа № 11: fsspec и Parquet."""
+import os
+import tempfile
 import time
-import urllib.parse
 from pathlib import Path
 
 import fsspec
@@ -15,292 +10,300 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
-import requests
+from dotenv import load_dotenv
+from fsspec.implementations.github import GithubFileSystem
+from fsspec.implementations.local import LocalFileSystem
 from fsspec.implementations.zip import ZipFileSystem
+from pyarrow import csv
+from pyarrow.fs import FSSpecHandler, PyFileSystem
 
-current_dir = Path(__file__).resolve().parent
-data_dir = current_dir / "data"
-data_dir.mkdir(exist_ok=True)
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+IMAGES_DIR = BASE_DIR / "images"
+GITHUB_USER = "tiagoantao"  # Владелец репозитория с учебными файлами
+GITHUB_REPO = "python-performance"
+GITHUB_ROOT_PATH = "08-persistence/sec1-fsspec"
+GITHUB_ZIP_PATH = "08-persistence/sec1-fsspec/dummy.zip"
+TAXI_CSV = DATA_DIR / "yellow_tripdata_2020-01.csv"
+PARQUET_FILE = DATA_DIR / "202001.parquet"
 
-images_dir = current_dir / "images"
-images_dir.mkdir(exist_ok=True)
-
-# Ссылки из методических указаний кафедры
-GITHUB_ZIP_URL = (
-    "https://raw.githubusercontent.com/tiagoantao/python-performance/"
-    "master/08-persistence/sec1-fsspec/dummy.zip"
-)
-YANDEX_DISK_PUBLIC_URL = "https://disk.yandex.ru/d/UVdH9zVhbHTrVw"
-
-
-def download_stream(url: str, dest_path: Path, description: str) -> None:
-    """Потоковая загрузка файла по прямому URL с выводом прогресса."""
-    print(f"Загрузка: {description} -> {dest_path.name}")
-    response = requests.get(url, stream=True, timeout=30)
-    response.raise_for_status()
-
-    total_bytes = int(response.headers.get("content-length", 0))
-    chunk_size = 1024 * 1024  # 1 МБ
-    downloaded = 0
-
-    with open(dest_path, "wb") as f:
-        for chunk in response.iter_content(chunk_size=chunk_size):
-            if chunk:
-                f.write(chunk)
-                downloaded += len(chunk)
-                if total_bytes > 0:
-                    pct = (downloaded / total_bytes) * 100
-                    mb_down = downloaded / (1024 * 1024)
-                    mb_total = total_bytes / (1024 * 1024)
-                    print(
-                        f"\r  Прогресс: {pct:.1f}% ({mb_down:.1f}/{mb_total:.1f} МБ)",
-                        end="",
-                    )
-    print("\n  Загрузка успешно завершена.")
+# Загружаем локальные секреты из .env (сам файл не должен попадать в Git).
+load_dotenv(BASE_DIR / ".env")
 
 
-def ensure_yandex_disk_file(public_url: str, target_dir: Path) -> Path:
-    """Скачивание файла с публичной ссылки Яндекс.Диска через официальный REST API."""
-    # Проверяем, может файл уже лежит на диске
-    for existing_file in target_dir.glob("yellow_tripdata*.csv*"):
-        if existing_file.stat().st_size > 100_000:
-            print(f"Обнаружен локальный файл датасета: {existing_file.name}")
-            return existing_file
-
-    print(f"Запрос прямой ссылки для Яндекс.Диска ({public_url})...")
-    api_endpoint = "https://cloud-api.yandex.net/v1/disk/public/resources/download"
-    params = {"public_key": public_url}
-
-    resp = requests.get(api_endpoint, params=params, timeout=15)
-    resp.raise_for_status()
-    download_info = resp.json()
-
-    direct_url = download_info.get("href")
-    if not direct_url:
-        raise RuntimeError(f"Не удалось получить прямую ссылку: {download_info}")
-
-    # Извлекаем оригинальное имя файла из параметров ответа
-    parsed = urllib.parse.urlparse(direct_url)
-    qs = urllib.parse.parse_qs(parsed.query)
-    filename = qs.get("filename", ["yellow_tripdata_2020-01.csv"])[0]
-    out_file = target_dir / filename
-
-    download_stream(direct_url, out_file, "Датасет такси с Яндекс.Диска")
-    return out_file
+def prepare_directories():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def ensure_github_zip(target_dir: Path) -> Path:
-    """Скачивание оригинального dummy.zip из репозитория книги через GitHub raw."""
-    zip_path = target_dir / "dummy.zip"
-    if zip_path.exists() and zip_path.stat().st_size > 0:
-        print(f"Обнаружен локальный архив: {zip_path.name}")
-        return zip_path
-
-    try:
-        download_stream(GITHUB_ZIP_URL, zip_path, "Архив dummy.zip из GitHub")
-    except Exception as exc:
-        print(f"Ошибка загрузки с GitHub ({exc}), пробуем зеркало master...")
-        alt_url = "https://github.com/tiagoantao/python-performance/raw/master/08-persistence/sec1-fsspec/dummy.zip"
-        download_stream(alt_url, zip_path, "Зеркало dummy.zip")
-
-    return zip_path
+def get_zip_list(fs, root_path=""):
+    """Рекурсивно найти ZIP-архивы в файловой системе."""
+    for root, _, files in fs.walk(root_path):
+        for filename in files:
+            if filename.lower().endswith(".zip"):
+                yield f"{root}/{filename}".lstrip("/")
 
 
-def run_fsspec_pipeline(zip_archive: Path) -> None:
-    """Шаг 1: Работа с fsspec, ZipFileSystem и цепочками URL."""
-    print("ЭТАП 1: АБСТРАКЦИЯ ФАЙЛОВЫХ СИСТЕМ (FSSPEC)")
+def get_github_filesystem():
+    """Создать GitHub FS; токен берётся из переменной окружения."""
+    token = os.getenv("GITHUB_TOKEN")
+    username = os.getenv("GITHUB_USERNAME")
 
-    # 1. Инспекция архива через fsspec ZipFileSystem
-    zfs = ZipFileSystem(str(zip_archive))
-    csv_files = [f for f in zfs.find("") if f.endswith(".csv")]
-    print(f"Файлы внутри архива: {csv_files}")
-
-    for fname in csv_files:
-        with zfs.open(fname) as f:
-            df = pd.read_csv(f)
-            print(f"Файл {fname}: строк={len(df)}, колонок={len(df.columns)}")
-            print(df.describe())
-
-    # 2. Чтение по цепочке URL (URL Chaining) без распаковки на диск
-    first_csv = csv_files[0] if csv_files else "dummy1.csv"
-    chained_url = f"zip://{first_csv}::{zip_archive.resolve()}"
-    print(f"\nЧтение через цепочку URL: {chained_url}")
-    with fsspec.open(chained_url, "rt") as f:
-        direct_df = pd.read_csv(f)
-        print("Содержимое таблицы:")
-        print(direct_df)
-
-
-def inspect_parquet_internals(source_csv: Path) -> pa.Table:
-    """Шаг 2: Конвертация CSV такси в Parquet и детальная инспекция схемы."""
-    print("\nЭТАП 2: ИНСПЕКЦИЯ МЕТАДАННЫХ PARQUET (PYARROW)")
-
-    print(f"Чтение {source_csv.name} в PyArrow Table...")
-    # Ограничиваем срез до 300 000 строк для быстрого бенчмарка в лабораторных условиях
-    read_options = pa.csv.ReadOptions(block_size=10 * 1024 * 1024)
-    table = pa.csv.read_csv(source_csv, read_options=read_options)
-    if table.num_rows > 300_000:
-        table = table.slice(0, 300_000)
-
-    parquet_path = data_dir / "202001_sample.parquet"
-    pq.write_table(table, parquet_path, compression="SNAPPY")
-
-    parquet_file = pq.ParquetFile(parquet_path)
-    meta = parquet_file.metadata
-
-    print(f"Число строк в выборке: {meta.num_rows:,}")
-    print(f"Число колонок: {meta.num_columns}")
-    print(f"Число групп строк (Row Groups): {meta.num_row_groups}")
-
-    row_group = meta.row_group(0)
-    print(f"Общий несжатый размер группы строк: {row_group.total_byte_size:,} байт")
-
-    # Ищем числовую колонку с чаевыми или стоимостью (tip_amount / total_amount)
-    col_idx = None
-    for idx, col_name in enumerate(table.column_names):
-        if "tip" in col_name.lower() or "amount" in col_name.lower():
-            col_idx = idx
-            break
-    if col_idx is None:
-        col_idx = 0
-
-    target_col = row_group.column(col_idx)
-    print(f"\nМетаданные колонки '{target_col.path_in_schema}':")
-    print(f"  Физический тип: {target_col.physical_type}")
-    print(f"  Алгоритм сжатия: {target_col.compression}")
-    if target_col.statistics:
-        print(
-            f"  Статистика min/max: [{target_col.statistics.min}, {target_col.statistics.max}]"
+    if not token or not username:
+        raise RuntimeError(
+            "Не заданы GITHUB_TOKEN и/или GITHUB_USERNAME. "
+            "Укажи в .env свой GitHub username и Personal Access Token."
         )
-        print(f"  Пропущенных значений: {target_col.statistics.null_count}")
 
+    fs = GithubFileSystem(
+        GITHUB_USER,
+        GITHUB_REPO,
+        username=username,
+        token=token,
+    )
+    print("Каталог репозитория:", GITHUB_ROOT_PATH)
+    print("Содержимое каталога:", fs.ls(GITHUB_ROOT_PATH))
+    return fs
+
+
+def copy_github_archives(fs, archive_dir):
+    """Скопировать найденные архивы в локальную временную папку."""
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    archives = []
+    for index, remote_path in enumerate(get_zip_list(fs, GITHUB_ROOT_PATH)):
+        local_path = archive_dir / f"archive_{index}.zip"
+        print(f"Копирование {remote_path}")
+        fs.get_file(remote_path, str(local_path))
+        archives.append((remote_path, local_path))
+    if not archives:
+        raise FileNotFoundError("В репозитории GitHub не найдено ZIP-архивов.")
+    return archives
+
+
+def describe_csv_files_in_archives(archives):
+    """Вывести describe() для CSV-файлов, находящихся внутри ZIP."""
+    for remote_path, local_path in archives:
+        print(f"\nАрхив: {remote_path}")
+        zip_fs = ZipFileSystem(str(local_path))
+        for filename in zip_fs.find(""):
+            if filename.lower().endswith(".csv"):
+                print(f"\nCSV: {filename}")
+                with zip_fs.open(filename, "rb") as file:
+                    frame = pd.read_csv(file)
+                print(frame.describe(include="all"))
+
+
+def demonstrate_url_chaining(local_archive):
+    """Прочитать CSV из локального ZIP без распаковки."""
+    zip_fs = ZipFileSystem(str(local_archive))
+    csv_files = [p for p in zip_fs.find("") if p.lower().endswith(".csv")]
+    if not csv_files:
+        return
+    url = f"zip://{csv_files[0]}::{local_archive.resolve()}"
+    print("\nURL chaining:", url)
+    with fsspec.open(url, "rt") as file:
+        print(pd.read_csv(file).head())
+
+
+def demonstrate_github_url_chaining():
+    """Прочитать CSV напрямую из ZIP на GitHub через цепочку URL."""
+    url = (
+        f"zip://dummy1.csv::github://{GITHUB_USER}:{GITHUB_REPO}"
+        f"@/{GITHUB_ZIP_PATH}"
+    )
+    print("\nGitHub URL chaining:", url)
+    try:
+        with fsspec.open(url, "rt") as file:
+            print(pd.read_csv(file).head())
+    except Exception as error:
+        print(f"Удалённое чтение не выполнено: {error}")
+
+
+def demonstrate_local_filesystem(local_archive):
+    fs = LocalFileSystem()
+    print("\nЛокальная файловая система:", fs.ls(str(local_archive.parent)))
+    zip_fs = ZipFileSystem(str(local_archive))
+    print("Содержимое ZIP:", zip_fs.find(""))
+
+
+def demonstrate_pyarrow_integration(local_archive):
+    """Подключить ZipFileSystem к файловой системе PyArrow."""
+    zip_fs = ZipFileSystem(str(local_archive))
+    arrow_fs = PyFileSystem(FSSpecHandler(zip_fs))
+    csv_files = [p for p in zip_fs.find("") if p.lower().endswith(".csv")]
+    if not csv_files:
+        return
+    table = csv.read_csv(arrow_fs.open_input_stream(csv_files[0]))
+    print("\nPyArrow через fsspec:")
+    print(f"Строк: {table.num_rows:,}; колонок: {table.num_columns}")
+    print(table.schema)
+
+
+def convert_csv_to_parquet():
+    """Прочитать весь Taxi CSV и записать его в Parquet."""
+    if not TAXI_CSV.exists():
+        raise FileNotFoundError(
+            f"Не найден {TAXI_CSV}. Положите CSV в каталог data/."
+        )
+    print(f"\nЧтение полного датасета {TAXI_CSV.name}")
+    table = csv.read_csv(TAXI_CSV)
+    print(f"Строк: {table.num_rows:,}; колонок: {table.num_columns}")
+    pq.write_table(table, PARQUET_FILE, compression="SNAPPY")
+    print(f"CSV: {TAXI_CSV.stat().st_size / 1024**2:.2f} МБ")
+    print(f"Parquet: {PARQUET_FILE.stat().st_size / 1024**2:.2f} МБ")
     return table
 
 
-def benchmark_compression_and_rle(table: pa.Table) -> None:
-    """Шаг 3: Сравнение алгоритмов сжатия (Snappy vs ZSTD) и эффекта RLE."""
-    print("\nЭТАП 3: БЕНЧМАРК АЛГОРИТМОВ СЖАТИЯ И КОДИРОВАНИЯ RLE")
+def inspect_parquet_metadata(parquet_path):
+    parquet_file = pq.ParquetFile(parquet_path)
+    metadata = parquet_file.metadata
+    print("\nМетаданные файла:")
+    print(metadata)
+    print("\nСхема:")
+    print(parquet_file.schema)
+    for index in range(metadata.num_row_groups):
+        group = metadata.row_group(index)
+        print(
+            f"Row Group {index}: строк={group.num_rows:,}, "
+            f"колонок={group.num_columns}, "
+            f"размер={group.total_byte_size:,} байт"
+        )
 
-    snappy_file = data_dir / "bench_snappy.parquet"
-    zstd_file = data_dir / "bench_zstd.parquet"
-
-    t0 = time.perf_counter()
-    pq.write_table(table, snappy_file, compression="SNAPPY")
-    t_snappy = time.perf_counter() - t0
-
-    t0 = time.perf_counter()
-    pq.write_table(table, zstd_file, compression="ZSTD")
-    t_zstd = time.perf_counter() - t0
-
-    snappy_kb = snappy_file.stat().st_size / 1024
-    zstd_kb = zstd_file.stat().st_size / 1024
-
-    print(f"Snappy: {snappy_kb:.1f} КБ, время записи: {t_snappy:.4f} с")
-    print(f"ZSTD:   {zstd_kb:.1f} КБ, время записи: {t_zstd:.4f} с")
-
-    # Исследование кодирования RLE на упорядоченных данных
-    # Выбираем первую строковую или целочисленную категориальную колонку (например VendorID)
-    cat_col_name = "VendorID" if "VendorID" in table.column_names else table.column_names[0]
-    raw_col = table[cat_col_name]
-
-    # Создаем отсортированную версию для проверки сжатия серий RLE
-    sorted_indices = pc.sort_indices(raw_col)
-    sorted_col = raw_col.take(sorted_indices)
-
-    rle_table = pa.Table.from_arrays([raw_col, sorted_col], names=["unordered", "ordered"])
-    rle_file = data_dir / "bench_rle.parquet"
-    pq.write_table(rle_table, rle_file)
-
-    rle_meta = pq.ParquetFile(rle_file).metadata.row_group(0)
-    unord_size = rle_meta.column(0).total_compressed_size
-    ord_size = rle_meta.column(1).total_compressed_size
-
-    print(f"\nИсследование RLE на колонке '{cat_col_name}':")
-    print(f"  Неотсортированная (unordered): {unord_size:,} байт")
-    print(f"  Отсортированная (ordered RLE): {ord_size:,} байт")
-    print(f"  Фактор сжатия: {unord_size / max(ord_size, 1):.1f}x")
-
-    save_visualizations(snappy_kb, zstd_kb, unord_size, ord_size)
+    column_name = "tip_amount"
+    if column_name not in parquet_file.schema.names:
+        raise KeyError(f"В схеме отсутствует колонка {column_name}.")
+    column_index = parquet_file.schema.names.index(column_name)
+    for index in range(metadata.num_row_groups):
+        print(f"\nМетаданные {column_name}, Row Group {index}:")
+        print(metadata.row_group(index).column(column_index))
 
 
-def save_visualizations(
-    snappy_kb: float,
-    zstd_kb: float,
-    unord_b: int,
-    ord_b: int,
-) -> None:
-    """Сохранение графиков в папку images."""
-    # 1. Snappy vs ZSTD
-    plt.figure(figsize=(7, 4.5))
-    bars1 = plt.bar(
-        ["Snappy", "Zstandard (ZSTD)"],
-        [snappy_kb, zstd_kb],
-        color=["#3498db", "#2ecc71"],
-        width=0.45,
-        edgecolor="black",
-        alpha=0.85,
+def compare_compression(table):
+    results = {}
+    for codec in ("SNAPPY", "ZSTD"):
+        path = DATA_DIR / f"202001_{codec.lower()}.parquet"
+        start = time.perf_counter()
+        pq.write_table(table, path, compression=codec)
+        elapsed = time.perf_counter() - start
+        size = path.stat().st_size / 1024**2
+        results[codec] = size
+        print(f"{codec}: {size:.2f} МБ; запись {elapsed:.2f} с")
+    save_compression_chart(results)
+
+
+def compare_dictionary_encoding(table):
+    """Сравнить размер tip_amount со словарным кодированием и без него."""
+    name = "tip_amount"
+    if name not in table.column_names:
+        print(f"Нет колонки {name}; Dictionary Encoding пропущено.")
+        return
+    unique_count = len(pc.unique(table[name].combine_chunks()))
+    print(f"\nУникальных значений {name}: {unique_count:,}")
+    for enabled in (True, False):
+        label = "dictionary" if enabled else "plain"
+        path = DATA_DIR / f"dictionary_{label}.parquet"
+        pq.write_table(
+            table.select([name]), path, compression="SNAPPY",
+            use_dictionary=enabled,
+        )
+        column = pq.ParquetFile(path).metadata.row_group(0).column(0)
+        print(
+            f"{label}: {path.stat().st_size / 1024**2:.2f} МБ; "
+            f"encodings={column.encodings}; compression={column.compression}"
+        )
+
+
+def compare_rle_encoding(table):
+    """Сравнить VendorID до и после сортировки."""
+    name = "VendorID"
+    if name not in table.column_names:
+        raise KeyError(f"В таблице отсутствует колонка {name}.")
+    original = table[name].combine_chunks()
+    indices = pc.sort_indices(original)
+    ordered = pc.take(original, indices)
+    comparison = pa.Table.from_arrays(
+        [original, ordered], names=["unordered", "ordered"]
     )
-    plt.ylabel("Размер файла (КБ)")
-    plt.title("Сравнение размера Parquet: Snappy vs ZSTD")
+    path = DATA_DIR / "vendor_id_rle_comparison.parquet"
+    pq.write_table(comparison, path, compression="SNAPPY")
+    metadata = pq.ParquetFile(path).metadata.row_group(0)
+    sizes = []
+    for index, label in enumerate(("unordered", "ordered")):
+        column = metadata.column(index)
+        sizes.append(column.total_compressed_size)
+        print(
+            f"{label}: {column.total_compressed_size:,} байт; "
+            f"encodings={column.encodings}; compression={column.compression}"
+        )
+    print(f"Отношение размеров: {sizes[0] / max(sizes[1], 1):.2f}x")
+    save_rle_chart(*sizes)
+
+
+def save_compression_chart(results):
+    labels = list(results)
+    values = [results[label] for label in labels]
+    plt.figure(figsize=(7, 4.5))
+    bars = plt.bar(labels, values)
+    plt.ylabel("Размер файла, МБ")
+    plt.title("Сравнение сжатия Parquet: Snappy и ZSTD")
     plt.grid(axis="y", linestyle="--", alpha=0.5)
-
-    for bar in bars1:
-        h = bar.get_height()
-        plt.text(
-            bar.get_x() + bar.get_width() / 2,
-            h + max(snappy_kb, zstd_kb) * 0.02,
-            f"{h:.1f} КБ",
-            ha="center",
-            fontweight="bold",
-        )
-
+    for bar, value in zip(bars, values):
+        plt.text(bar.get_x() + bar.get_width()/2, value, f"{value:.2f}",
+                 ha="center", va="bottom")
     plt.tight_layout()
-    chart1 = images_dir / "parquet_compression_benchmark.png"
-    plt.savefig(chart1, dpi=150)
+    path = IMAGES_DIR / "parquet_compression_benchmark.png"
+    plt.savefig(path, dpi=150)
     plt.close()
-    print(f"График сохранен: {chart1}")
+    print("График:", path)
 
-    # 2. Влияние RLE
+
+def save_rle_chart(unordered, ordered):
     plt.figure(figsize=(7, 4.5))
-    bars2 = plt.bar(
-        ["Unordered", "Ordered (RLE)"],
-        [unord_b, ord_b],
-        color=["#e74c3c", "#9b59b6"],
-        width=0.45,
-        edgecolor="black",
-        alpha=0.85,
-    )
+    bars = plt.bar(["Unordered", "Ordered"], [unordered, ordered])
     plt.yscale("log")
-    plt.ylabel("Размер на диске в байтах (лог. шкала)")
-    plt.title("Влияние сортировки данных на эффективность сжатия (RLE)")
+    plt.ylabel("Размер колонки, байт (лог. шкала)")
+    plt.title("Влияние сортировки VendorID на размер Parquet")
     plt.grid(axis="y", linestyle="--", alpha=0.5, which="both")
-
-    for bar in bars2:
-        h = bar.get_height()
-        plt.text(
-            bar.get_x() + bar.get_width() / 2,
-            h * 1.25,
-            f"{int(h):,} B",
-            ha="center",
-            fontweight="bold",
-        )
-
+    for bar, value in zip(bars, (unordered, ordered)):
+        plt.text(bar.get_x() + bar.get_width()/2, value, f"{value:,}",
+                 ha="center", va="bottom")
     plt.tight_layout()
-    chart2 = images_dir / "rle_encoding_comparison.png"
-    plt.savefig(chart2, dpi=150)
+    path = IMAGES_DIR / "rle_encoding_comparison.png"
+    plt.savefig(path, dpi=150)
     plt.close()
-    print(f"График сохранен: {chart2}")
+    print("График:", path)
 
 
-def main() -> None:
-    # Шаг 0: Скачивание реальных файлов из методички в папку data
-    zip_file = ensure_github_zip(data_dir)
-    taxi_csv = ensure_yandex_disk_file(YANDEX_DISK_PUBLIC_URL, data_dir)
+def main():
+    prepare_directories()
 
-    # Запуск этапов методички
-    run_fsspec_pipeline(zip_file)
-    arrow_table = inspect_parquet_internals(taxi_csv)
-    benchmark_compression_and_rle(arrow_table)
+    print("\n1. GITHUB FILESYSTEM И ПОИСК ZIP")
+    github_fs = get_github_filesystem()
+    with tempfile.TemporaryDirectory() as temp_dir:
+        archives = copy_github_archives(github_fs, Path(temp_dir))
+        describe_csv_files_in_archives(archives)
+        local_archive = archives[0][1]
+
+        print("\n2. URL CHAINING")
+        demonstrate_url_chaining(local_archive)
+        demonstrate_github_url_chaining()
+
+        print("\n3. LOCAL FILESYSTEM И PYARROW")
+        demonstrate_local_filesystem(local_archive)
+        demonstrate_pyarrow_integration(local_archive)
+
+    print("\n4. CSV -> PARQUET")
+    table = convert_csv_to_parquet()
+
+    print("\n5. МЕТАДАННЫЕ PARQUET")
+    inspect_parquet_metadata(PARQUET_FILE)
+
+    print("\n6. СЖАТИЕ И КОДИРОВАНИЕ")
+    compare_compression(table)
+    compare_dictionary_encoding(table)
+    compare_rle_encoding(table)
+
+    print("\nРабота завершена.")
 
 
 if __name__ == "__main__":
