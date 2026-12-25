@@ -33,3 +33,10 @@ dask-worker-space/
 # Локальные файлы настроек редактора
 .vscode/
 .idea/
+
+
+PR/11_storage_fsspec_parquet/data/
+PR/12_storage_parquet_zarr/data/
+PR/13_cpython/*.c
+PR/13_cpython/*.html
+PR/13_cpython/*.pyd
